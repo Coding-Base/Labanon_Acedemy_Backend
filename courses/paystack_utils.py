@@ -11,7 +11,32 @@ import logging
 logger = logging.getLogger(__name__)
 
 PAYSTACK_BASE_URL = 'https://api.paystack.co'
-PAYSTACK_SECRET_KEY = os.getenv('paystack_test_secret_key') or settings.PAYSTACK_SECRET_KEY
+
+
+def get_paystack_secret_key():
+    """Return configured Paystack secret key, preferring PAYSTACK_SECRET_KEY in production."""
+    live_or_configured = getattr(settings, 'PAYSTACK_SECRET_KEY', None) or os.getenv('PAYSTACK_SECRET_KEY')
+    if live_or_configured:
+        return live_or_configured
+    return os.getenv('paystack_test_secret_key') or ''
+
+
+def get_paystack_webhook_secrets():
+    """Return candidate Paystack secret keys for webhook HMAC verification."""
+    secrets = []
+    explicit_webhook_secret = getattr(settings, 'PAYSTACK_WEBHOOK_SECRET', None) or os.getenv('PAYSTACK_WEBHOOK_SECRET')
+    configured = getattr(settings, 'PAYSTACK_SECRET_KEY', None) or os.getenv('PAYSTACK_SECRET_KEY')
+    test_secret = os.getenv('paystack_test_secret_key')
+    for candidate in (explicit_webhook_secret, configured):
+        if candidate and candidate not in secrets:
+            secrets.append(candidate)
+    # Only fall back to test secret if DEBUG is True or no live key is configured
+    if (getattr(settings, 'DEBUG', False) or not secrets) and test_secret and test_secret not in secrets:
+        secrets.append(test_secret)
+    return secrets
+
+
+PAYSTACK_SECRET_KEY = get_paystack_secret_key()
 
 
 class PaystackError(Exception):
@@ -23,7 +48,7 @@ class PaystackClient:
     """Client for interacting with Paystack API."""
     
     def __init__(self, secret_key=None):
-        self.secret_key = secret_key or PAYSTACK_SECRET_KEY
+        self.secret_key = secret_key or get_paystack_secret_key()
         self.base_url = PAYSTACK_BASE_URL
         self.headers = {
             'Authorization': f'Bearer {self.secret_key}',

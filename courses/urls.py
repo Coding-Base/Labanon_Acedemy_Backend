@@ -19,7 +19,8 @@ from .payment_views import (
     PaymentSplitConfigView, ExchangeRateView,
     InitiateFlutterwavePaymentView, VerifyFlutterwavePaymentView, 
     FlutterwaveWebhookView, FlutterwaveSubAccountViewSet, 
-    FlutterwaveListBanksView, FlutterwaveVerifyAccountView, PaymentReconciliationView
+    FlutterwaveListBanksView, FlutterwaveVerifyAccountView, PaymentReconciliationView,
+    PaystackWebhookInfoView, AdminReverifyPaymentView, AdminConfirmPaymentView
 )
 from .verification_views import (
     InstitutionComplianceFormView, AdminComplianceDashboardView,
@@ -91,6 +92,10 @@ urlpatterns = [
     path('analytics/track/', TrackPageView.as_view(), name='analytics-track'),
     path('analytics/referrers/', ReferrerStatsView.as_view(), name='analytics-referrers'),
     path('payments/webhook/', PaystackWebhookView.as_view(), name='paystack-webhook'),
+    path('payments/paystack/webhook/', PaystackWebhookView.as_view(), name='paystack-webhook-canonical'),
+    path('payments/admin/webhook-info/', PaystackWebhookInfoView.as_view(), name='admin-webhook-info'),
+    path('payments/<int:payment_id>/reverify/', AdminReverifyPaymentView.as_view(), name='admin-reverify-payment'),
+    path('payments/<int:payment_id>/confirm/', AdminConfirmPaymentView.as_view(), name='admin-confirm-payment'),
     path('payments/exchange-rate/', ExchangeRateView.as_view(), name='exchange-rate'),
 
     # Referral system

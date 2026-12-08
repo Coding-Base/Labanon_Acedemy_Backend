@@ -277,18 +277,34 @@ class PaymentSerializer(serializers.ModelSerializer):
     merchant_fee = serializers.DecimalField(source='platform_fee', max_digits=10, decimal_places=2, read_only=True)
     gateway_fee = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     net_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.SerializerMethodField()
+    manual_confirmed_by_username = serializers.CharField(source='manual_confirmed_by.username', read_only=True, allow_null=True)
     # Currency for this payment (ISO 4217 code)
     currency = serializers.CharField(max_length=3, required=False)
 
     class Meta:
         model = Payment
         fields = [
-            'id', 'user', 'course', 'course_title', 'diploma', 'diploma_title',
+            'id', 'user', 'user_email', 'user_name', 'course', 'course_title', 'diploma', 'diploma_title',
             'amount', 'currency', 'kind', 'platform_fee', 'creator_amount', 'paystack_reference',
             'provider_reference', 'payment_provider', 'gateway', 'reference', 'merchant_fee',
-            'gateway_fee', 'net_amount', 'status', 'created_at', 'verified_at'
+            'gateway_fee', 'net_amount', 'status', 'webhook_received', 'webhook_received_at',
+            'webhook_attempts', 'manual_confirmed_by_username', 'manual_confirmed_at',
+            'manual_confirmation_note', 'created_at', 'verified_at'
         ]
-        read_only_fields = ['platform_fee', 'creator_amount', 'gateway_fee', 'net_amount', 'status', 'created_at', 'verified_at']
+        read_only_fields = [
+            'platform_fee', 'creator_amount', 'gateway_fee', 'net_amount', 'status',
+            'webhook_received', 'webhook_received_at', 'webhook_attempts',
+            'manual_confirmed_by_username', 'manual_confirmed_at', 'manual_confirmation_note',
+            'created_at', 'verified_at'
+        ]
+
+    def get_user_name(self, obj):
+        if not obj.user:
+            return ''
+        full = f"{obj.user.first_name or ''} {obj.user.last_name or ''}".strip()
+        return full or obj.user.username
 
     def get_reference(self, obj):
         """Return the appropriate reference based on payment provider"""

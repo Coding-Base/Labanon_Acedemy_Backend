@@ -11,7 +11,7 @@ from rest_framework.response import Response
 
 from .webhook_verification import (
     PaystackWebhookVerifier, FlutterwaveWebhookVerifier, PaymentReconciliation,
-    WebhookVerificationError
+    WebhookVerificationError, fulfill_payment
 )
 from rest_framework import status, viewsets
 from django.conf import settings
@@ -23,16 +23,18 @@ from django.template.loader import render_to_string # Although we build string m
 
 from .models import (
     Payment, Course, Diploma, Enrollment, DiplomaEnrollment,
-    PaystackSubAccount, FlutterwaveSubAccount, ActivationFee, ActivationUnlock
+    PaystackSubAccount, FlutterwaveSubAccount, ActivationFee, ActivationUnlock,
+    WebhookEventLog
 )
 from materials.models import Material, MaterialPurchase
 from .models import Visit
 from .serializers import VisitSerializer
 from django.db.models import Count
 from .models import PaymentSplitConfig
-from .paystack_utils import PaystackClient, naira_to_kobo, calculate_split, generate_payment_reference, PaystackError
+from .paystack_utils import PaystackClient, naira_to_kobo, calculate_split, generate_payment_reference, PaystackError, get_paystack_secret_key
 from .flutterwave_utils import FlutterwaveClient, FlutterwaveError, generate_payment_reference as generate_flutterwave_reference
 from .serializers import PaymentSerializer
+from users.permissions import IsMasterAdmin
 from promos.models import PromoCode
 from .referral_utils import apply_referral_code, award_course_purchase, award_material_purchase
 try:
@@ -661,12 +663,16 @@ class InitiatePaymentView(APIView):
                 kind = Payment.KIND_DIPLOMA
             elif item_type == 'activation':
                 kind = Payment.KIND_UNLOCK
-                activation_meta = {
-                    'activation_type': request.data.get('activation_type'),
-                    'exam_id': request.data.get('exam_id') or request.data.get('item_id'),
-                    'subject_id': request.data.get('subject_id'),
-                    'activation_role': request.data.get('activation_role') or (request.data.get('activation') and request.data.get('activation').get('role')),
+                nested_act = request.data.get('activation') if isinstance(request.data.get('activation'), dict) else {}
+                raw_meta = {
+                    'activation_type': request.data.get('activation_type') or nested_act.get('activation_type'),
+                    'exam_id': request.data.get('exam_id') or nested_act.get('exam_id') or request.data.get('item_id'),
+                    'subject_id': request.data.get('subject_id') or nested_act.get('subject_id'),
+                    'activation_role': request.data.get('activation_role') or nested_act.get('role') or nested_act.get('activation_role'),
+                    'selected_subject_ids': request.data.get('selected_subject_ids') or nested_act.get('selected_subject_ids'),
+                    'mock_exam_id': request.data.get('mock_exam_id') or nested_act.get('mock_exam_id'),
                 }
+                activation_meta = {k: v for k, v in raw_meta.items() if v is not None}
             elif item_type == 'mock_exam':
                 # Mock exam unlock payment
                 from mock_exams.models import CustomMockExam
@@ -707,9 +713,9 @@ class InitiatePaymentView(APIView):
                 except Exception:
                     fee_currency = None
                 if not currency:
-                    currency = (fee_currency or 'NGN').upper()
-                    # default currency for payments
-                    currency = getattr(settings, 'DEFAULT_CURRENCY', 'NGN').upper()
+                    currency = (fee_currency or getattr(settings, 'DEFAULT_CURRENCY', 'NGN')).upper()
+            elif not currency:
+                currency = getattr(settings, 'DEFAULT_CURRENCY', 'NGN').upper()
             # For activation payments and material purchases platform receives full amount
             if kind in (Payment.KIND_UNLOCK, Payment.KIND_MATERIAL):
                 platform_fee = amount_decimal
@@ -769,7 +775,7 @@ class InitiatePaymentView(APIView):
                     payment_data['provider_reference'] = str(item.id)
             elif item_type == 'diploma':
                 payment_data['diploma'] = item
-            elif item_type == 'activation':
+            elif item_type in ('activation', 'mock_exam'):
                 # persist activation metadata for later processing
                 try:
                     payment_data['provider_reference'] = json.dumps(activation_meta)
@@ -859,7 +865,7 @@ class InitiatePaymentView(APIView):
                 logger.error(f"Paystack initialization failed: {str(e)}")
                 return Response({'detail': f'Payment initialization failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
 
-        except (Course.DoesNotExist, Diploma.DoesNotExist):
+        except (Course.DoesNotExist, Diploma.DoesNotExist, Material.DoesNotExist):
             return Response({'detail': 'Item not found'}, status=status.HTTP_404_NOT_FOUND)
         except Exception as e:
             logger.error(f"Payment initiation error: {str(e)}")
@@ -882,223 +888,43 @@ class VerifyPaymentView(APIView):
                 transaction_data = client.verify_payment(reference)
 
                 if transaction_data.get('status') == 'success':
-                    # Verify paid amount matches expected amount to prevent price tampering
-                    paid_kobo = transaction_data.get('amount', 0)
-                    expected_kobo = int(payment.amount * 100)
-                    if paid_kobo < expected_kobo:
+                    # Verify currency & paid amount match expected to prevent price/currency tampering
+                    tx_currency = (transaction_data.get('currency') or '').strip().upper()
+                    if tx_currency and payment.currency and tx_currency != payment.currency.upper():
+                        logger.critical(f"Payment currency mismatch for reference {reference}: expected {payment.currency}, got {tx_currency}")
+                        return Response({'detail': 'Payment currency verification failed.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                    paid_kobo = transaction_data.get('amount')
+                    expected_kobo = int(Decimal(str(payment.amount)) * Decimal('100'))
+                    if paid_kobo is None or int(paid_kobo) < expected_kobo:
                         logger.critical(f"Payment amount mismatch for reference {reference}: expected {expected_kobo} kobo, got {paid_kobo} kobo")
                         return Response({'detail': 'Payment amount verification failed: paid amount does not match expected amount.'}, status=status.HTTP_400_BAD_REQUEST)
 
                     # Only process if not already successful to avoid duplicates
-                    if payment.status != Payment.SUCCESS:
-                        with transaction.atomic():
-                            payment.status = Payment.SUCCESS
-                            payment.verified_at = timezone.now()
+                    newly_verified = False
+                    with transaction.atomic():
+                        locked_payment = Payment.objects.select_for_update().get(id=payment.id)
+                        if locked_payment.status != Payment.SUCCESS:
+                            locked_payment.status = Payment.SUCCESS
+                            locked_payment.verified_at = timezone.now()
                             
                             # Extract gateway fee from Paystack response (in kobo, convert to Naira)
-                            gateway_fee_kobo = transaction_data.get('fees', 0)
-                            payment.gateway_fee = gateway_fee_kobo / 100  # Convert from kobo to Naira
-                            payment.net_amount = transaction_data.get('net', 0) / 100  # Convert from kobo to Naira
-                            
-                            payment.save()
+                            gateway_fee_kobo = transaction_data.get('fees', 0) or 0
+                            locked_payment.gateway_fee = Decimal(str(gateway_fee_kobo)) / Decimal('100')
+                            locked_payment.net_amount = Decimal(str(transaction_data.get('net', 0) or 0)) / Decimal('100')
+                            locked_payment.save()
 
-                            # Consume promo code atomically if present
-                            try:
-                                if getattr(payment, 'promo_code', None):
-                                    try:
-                                        promo = PromoCode.objects.select_for_update().get(code=payment.promo_code)
-                                        if promo.is_usable():
-                                            promo.consume()
-                                            logger.info(f"Promo {promo.code} consumed for Payment {payment.id}")
-                                        else:
-                                            logger.warning(f"Promo {promo.code} not usable when verifying Payment {payment.id}")
-                                    except PromoCode.DoesNotExist:
-                                        logger.warning(f"Promo code {payment.promo_code} not found for Payment {payment.id}")
-                            except Exception:
-                                logger.exception(f"Error consuming promo for Payment {payment.id}")
+                            fulfill_payment(locked_payment, transaction_data)
+                            newly_verified = True
+                        payment = locked_payment
 
-                            if payment.kind == Payment.KIND_COURSE and payment.course:
-                                Enrollment.objects.update_or_create(
-                                    user=payment.user,
-                                    course=payment.course,
-                                    defaults={'purchased': True, 'purchased_at': timezone.now()}
-                                )
-                                try:
-                                    award_course_purchase(payment)
-                                except Exception:
-                                    logger.exception(f"Failed to award course referral for Payment {payment.id}")
-                            elif payment.kind == Payment.KIND_DIPLOMA and payment.diploma:
-                                DiplomaEnrollment.objects.update_or_create(
-                                    user=payment.user,
-                                    diploma=payment.diploma,
-                                    defaults={'purchased': True, 'purchased_at': timezone.now()}
-                                )
-                            elif payment.kind == Payment.KIND_MATERIAL:
-                                # Grant access to material for the paying user
-                                try:
-                                    mat_id = None
-                                    # Prefer provider_reference payload if present
-                                    if payment.provider_reference:
-                                        try:
-                                            prov = json.loads(payment.provider_reference)
-                                            if isinstance(prov, dict):
-                                                mat_id = prov.get('material_id') or prov.get('item_id')
-                                            logger.info(f"[PAYMENT-DEBUG] Extracted material_id from provider_reference: {mat_id}")
-                                        except Exception as json_err:
-                                            logger.error(f"[PAYMENT-DEBUG] Failed to parse provider_reference JSON: {str(json_err)}")
-                                            mat_id = None
-
-                                    # Fallback to transaction metadata
-                                    if not mat_id:
-                                        tx_meta = transaction_data.get('metadata') or {}
-                                        mat_id = tx_meta.get('item_id') or tx_meta.get('material_id')
-                                        logger.info(f"[PAYMENT-DEBUG] Extracted material_id from metadata: {mat_id}")
-
-                                    if mat_id:
-                                        try:
-                                            # Ensure mat_id is a valid UUID string
-                                            import uuid as uuid_module
-                                            try:
-                                                # Convert string to UUID if needed
-                                                mat_id_uuid = uuid_module.UUID(str(mat_id)) if isinstance(mat_id, str) else mat_id
-                                                logger.info(f"[PAYMENT-DEBUG] Looking up Material with UUID: {mat_id_uuid}")
-                                            except (ValueError, TypeError):
-                                                logger.error(f"[PAYMENT-DEBUG] Invalid UUID format for material: {mat_id}")
-                                                raise ValueError(f"Invalid material UUID: {mat_id}")
-                                            
-                                            material_obj = Material.objects.get(id=mat_id_uuid)
-                                            logger.info(f"[PAYMENT-DEBUG] Found Material: {material_obj.name} (id={material_obj.id})")
-                                            
-                                            purchase, created = MaterialPurchase.objects.update_or_create(
-                                                user=payment.user,
-                                                material=material_obj,
-                                                defaults={'payment': payment, 'accessed_at': timezone.now()}
-                                            )
-                                            try:
-                                                award_material_purchase(payment, material_obj)
-                                            except Exception:
-                                                logger.exception(f"Failed to award material referral for Payment {payment.id}")
-                                            logger.info(f"[PAYMENT-DEBUG] MaterialPurchase {'created' if created else 'updated'}: {purchase.id}")
-                                        except Material.DoesNotExist:
-                                            logger.error(f"[PAYMENT-DEBUG] Material with id {mat_id} not found when finalizing payment {payment.id}")
-                                        except Exception as mat_err:
-                                            logger.error(f"[PAYMENT-DEBUG] Error creating MaterialPurchase for material {mat_id}: {str(mat_err)}", exc_info=True)
-                                    else:
-                                        logger.error(f"[PAYMENT-DEBUG] No material_id found in provider_reference or metadata for payment {payment.id}")
-                                except Exception as e:
-                                    logger.error(f"[PAYMENT-DEBUG] Failed to create MaterialPurchase for Payment {payment.id}: {str(e)}", exc_info=True)
-                            # Activation unlocks are handled below using provider transaction metadata
-                            elif payment.kind == Payment.KIND_UNLOCK:
-                                # Create ActivationUnlock record based on provider metadata
-                                try:
-                                    meta = None
-                                    if payment.provider_reference:
-                                        try:
-                                            meta = json.loads(payment.provider_reference)
-                                        except Exception:
-                                            meta = None
-
-                                    tx_meta = transaction_data.get('metadata') or {}
-                                    activation = None
-                                    if isinstance(tx_meta, dict) and tx_meta.get('activation'):
-                                        activation = tx_meta.get('activation')
-                                    elif isinstance(tx_meta, dict) and tx_meta.get('activation_type'):
-                                        # support providers that inline fields directly
-                                        activation = tx_meta
-                                    else:
-                                        activation = meta
-
-                                    exam_identifier = activation.get('exam_id') if activation else None
-                                    subject_id = activation.get('subject_id') if activation else None
-
-                                    # Support account-level activation: mark user as unlocked
-                                    try:
-                                        activation_type = activation.get('activation_type') if activation else None
-                                        if activation_type == 'account':
-                                            try:
-                                                u = payment.user
-                                                u.is_unlocked = True
-                                                u.save()
-                                                logger.info(f"User {u.id} marked as unlocked via account activation payment")
-                                            except Exception as ue:
-                                                logger.error(f"Failed to mark user unlocked: {str(ue)}")
-                                    except Exception:
-                                        logger.exception("Activation processing error")
-
-                                    selected_subject_ids = activation.get('selected_subject_ids', []) if activation else []
-
-                                    if exam_identifier or subject_id:
-                                        unlock, created = ActivationUnlock.objects.get_or_create(
-                                            user=payment.user,
-                                            exam_identifier=str(exam_identifier) if exam_identifier else None,
-                                            subject_id=int(subject_id) if subject_id else None,
-                                            defaults={'payment': payment}
-                                        )
-                                        # If unlock already existed (e.g. was previously revoked or expired), reactivate it with this new payment
-                                        if not created:
-                                            unlock.payment = payment
-                                            unlock.is_active = True
-                                            unlock.revoked_at = None
-                                            unlock.revocation_reason = None
-                                            unlock.expires_at = None
-                                            unlock.save(update_fields=['payment', 'is_active', 'revoked_at', 'revocation_reason', 'expires_at'])
-                                        if exam_identifier and selected_subject_ids:
-                                            try:
-                                                from cbt.models import Exam, Subject
-                                                exam = None
-                                                try:
-                                                    if str(exam_identifier).isdigit():
-                                                        exam = Exam.objects.get(id=int(exam_identifier))
-                                                    else:
-                                                        exam = Exam.objects.get(slug=exam_identifier)
-                                                except Exam.DoesNotExist:
-                                                    pass
-                                                
-                                                limit = exam.subject_select_limit if exam else 5
-                                                if limit == 0:
-                                                    limit = len(selected_subject_ids)
-                                                
-                                                subject_ids = selected_subject_ids[:limit] if isinstance(selected_subject_ids, list) else []
-                                                subjects = Subject.objects.filter(id__in=subject_ids)
-                                                unlock.selected_exam_subjects.set(subjects)
-                                                logger.info(f"Added {len(subjects)} subjects to unlock {unlock.id}")
-                                            except Exception as e:
-                                                logger.warning(f"Failed to set selected subjects for unlock {unlock.id}: {str(e)}")
-                                        # --- Exam Referral Cash Reward Hook ---
-                                        try:
-                                            from .exam_referral_views import check_exam_referral_reward
-                                            check_exam_referral_reward(payment.user, exam_identifier, unlock)
-                                        except Exception as ref_err:
-                                            logger.warning(f"Exam referral reward check failed for user {payment.user.id}: {ref_err}")
-                                    # Mark account unlocked if activation_type == 'account'
-                                    try:
-                                        activation_type = activation.get('activation_type') if activation else None
-                                        if activation_type == 'account':
-                                            try:
-                                                u = payment.user
-                                                u.is_unlocked = True
-                                                u.save()
-                                            except Exception as ue:
-                                                logger.error(f"Failed to mark user unlocked: {str(ue)}")
-                                    except Exception:
-                                        pass
-                                        # also handle account-level activation via presence of activation_type
-                                        try:
-                                            if activation and activation.get('activation_type') == 'account':
-                                                u = payment.user
-                                                u.is_unlocked = True
-                                                u.save()
-                                        except Exception as e:
-                                            logger.error(f"Failed to mark user unlocked: {str(e)}")
-                                except Exception as e:
-                                    logger.error(f"Failed to create activation unlock: {str(e)}")
-                        
-                        # Send Emails (Outside atomic block usually, but inside view is fine)
+                    if newly_verified:
                         send_successful_payment_emails(payment)
 
-                else:
-                    payment.status = Payment.FAILED
-                    payment.save()
+                elif transaction_data.get('status') in ('failed', 'reversed'):
+                    if payment.status != Payment.SUCCESS:
+                        payment.status = Payment.FAILED
+                        payment.save(update_fields=['status'])
 
                 serializer = PaymentSerializer(payment)
                 return Response(serializer.data, status=status.HTTP_200_OK)
@@ -1613,14 +1439,40 @@ class PaystackWebhookView(APIView):
         # Verify webhook signature
         if not PaystackWebhookVerifier.verify_signature(raw_body, signature):
             logger.warning("Invalid Paystack webhook signature")
+            try:
+                WebhookEventLog.objects.create(
+                    provider='paystack',
+                    event='signature_failed',
+                    reference='',
+                    signature_valid=False,
+                    status='rejected',
+                    message='Invalid X-Paystack-Signature header',
+                )
+            except Exception:
+                pass
             return Response({'detail': 'Invalid signature'}, status=status.HTTP_403_FORBIDDEN)
         
         try:
             data = json.loads(raw_body.decode('utf-8'))
+            event_name = data.get('event', '')
+            ref = (data.get('data') or {}).get('reference', '') or ''
             
             # Use webhook verifier to process the event
             result = PaystackWebhookVerifier.process_webhook(data)
             
+            try:
+                WebhookEventLog.objects.create(
+                    provider='paystack',
+                    event=event_name,
+                    reference=ref,
+                    signature_valid=True,
+                    status=result.get('action') or result.get('status', 'processed'),
+                    message=result.get('message', ''),
+                    payload=data,
+                )
+            except Exception:
+                logger.exception("Failed to write WebhookEventLog")
+
             if result.get('status') == 'error':
                 logger.error(f"Webhook processing error: {result.get('message')}")
                 # Still return 200 to acknowledge receipt - Paystack will retry if we don't
@@ -1639,9 +1491,29 @@ class PaystackWebhookView(APIView):
 
         except json.JSONDecodeError:
             logger.error("Invalid webhook payload (JSON decode error)")
+            try:
+                WebhookEventLog.objects.create(
+                    provider='paystack',
+                    event='invalid_json',
+                    signature_valid=True,
+                    status='error',
+                    message='JSONDecodeError',
+                )
+            except Exception:
+                pass
             return Response({'detail': 'Invalid payload'}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             logger.error(f"Webhook processing error: {str(e)}")
+            try:
+                WebhookEventLog.objects.create(
+                    provider='paystack',
+                    event='exception',
+                    signature_valid=True,
+                    status='error',
+                    message=str(e),
+                )
+            except Exception:
+                pass
             # Return 200 to acknowledge even on error - Paystack will retry if needed
             return Response({'status': 'ok', 'error': str(e)}, status=status.HTTP_200_OK)
 
@@ -1853,11 +1725,15 @@ class InitiateFlutterwavePaymentView(APIView):
             elif item_type == 'activation':
                 # Support activation unlocks via Flutterwave as well
                 kind = Payment.KIND_UNLOCK
-                activation_meta = {
+                raw_meta = {
                     'activation_type': request.data.get('activation_type'),
                     'exam_id': request.data.get('exam_id') or request.data.get('item_id'),
                     'subject_id': request.data.get('subject_id'),
+                    'activation_role': request.data.get('activation_role') or (request.data.get('activation') and request.data.get('activation').get('role')),
+                    'selected_subject_ids': request.data.get('selected_subject_ids'),
+                    'mock_exam_id': request.data.get('mock_exam_id'),
                 }
+                activation_meta = {k: v for k, v in raw_meta.items() if v is not None}
             else:
                 return Response({'detail': 'Invalid item_type'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1982,7 +1858,7 @@ class InitiateFlutterwavePaymentView(APIView):
                 logger.error(f"Flutterwave initialization failed: {str(e)}")
                 return Response({'detail': f'Payment initialization failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
 
-        except (Course.DoesNotExist, Diploma.DoesNotExist):
+        except (Course.DoesNotExist, Diploma.DoesNotExist, Material.DoesNotExist):
             return Response({'detail': 'Item not found'}, status=status.HTTP_404_NOT_FOUND)
         except Exception as e:
             logger.error(f"Flutterwave payment initiation error: {str(e)}")
@@ -2222,15 +2098,9 @@ class PaymentReconciliationView(APIView):
     
     Returns detailed reconciliation results including payments that were updated.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsMasterAdmin]
     
     def post(self, request):
-        # Require admin or staff permission
-        if not (request.user.is_staff or request.user.is_superuser):
-            return Response(
-                {'detail': 'Admin access required'},
-                status=status.HTTP_403_FORBIDDEN
-            )
         
         try:
             # Get reconciliation parameters
@@ -2439,3 +2309,240 @@ class FlutterwaveVerifyAccountView(APIView):
         except Exception as e:
             logger.error(f"Error verifying account: {str(e)}")
             return Response({'detail': f'Error: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class PaystackWebhookInfoView(APIView):
+    """Admin endpoint returning the Paystack webhook URL, configuration status, and recent webhook logs."""
+    permission_classes = [IsMasterAdmin]
+
+    def get(self, request):
+        backend_base = (os.getenv('BACKEND_URL') or '').rstrip('/')
+        if backend_base:
+            webhook_url = f"{backend_base}/api/payments/paystack/webhook/"
+            legacy_url = f"{backend_base}/api/payments/webhook/"
+        else:
+            webhook_url = request.build_absolute_uri('/api/payments/paystack/webhook/')
+            legacy_url = request.build_absolute_uri('/api/payments/webhook/')
+
+        secret = get_paystack_secret_key()
+        is_live_key = bool(secret and secret.startswith('sk_live_'))
+
+        logs_qs = WebhookEventLog.objects.filter(provider='paystack').order_by('-created_at')[:15]
+        recent_logs = [
+            {
+                'id': log.id,
+                'event': log.event,
+                'reference': log.reference,
+                'signature_valid': log.signature_valid,
+                'status': log.status,
+                'message': log.message,
+                'created_at': log.created_at.isoformat(),
+            }
+            for log in logs_qs
+        ]
+        last_valid = WebhookEventLog.objects.filter(provider='paystack', signature_valid=True).order_by('-created_at').first()
+
+        return Response({
+            'webhook_url': webhook_url,
+            'legacy_webhook_url': legacy_url,
+            'secret_configured': bool(secret),
+            'key_mode': 'live' if is_live_key else ('test' if secret else 'missing'),
+            'total_received': WebhookEventLog.objects.filter(provider='paystack').count(),
+            'last_received_at': last_valid.created_at.isoformat() if last_valid else None,
+            'recent_logs': recent_logs,
+        }, status=status.HTTP_200_OK)
+
+
+class AdminReverifyPaymentView(APIView):
+    """Master Admin endpoint to manually re-query Paystack/Flutterwave for a single payment."""
+    permission_classes = [IsMasterAdmin]
+
+    def post(self, request, payment_id):
+        try:
+            payment = Payment.objects.select_related('user', 'course', 'diploma').get(id=payment_id)
+        except Payment.DoesNotExist:
+            return Response({'detail': 'Payment not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if payment.status == Payment.SUCCESS:
+            # Ensure non-consumable unlocks are idempotently applied without re-consuming promos or extending subscriptions
+            with transaction.atomic():
+                fulfill_payment(payment, skip_consumables=True)
+            return Response({
+                'status': 'already_success',
+                'message': f'Payment #{payment.id} is already marked as successful.',
+                'payment': PaymentSerializer(payment).data,
+            }, status=status.HTTP_200_OK)
+
+        if payment.payment_provider == Payment.PROVIDER_FLUTTERWAVE:
+            ref = payment.flutterwave_reference
+            if not ref:
+                return Response({'detail': 'Payment has no Flutterwave reference to verify.'}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                client = FlutterwaveClient()
+                tx_data = client.verify_payment_by_reference(ref)
+                gw_status = (tx_data.get('status') or '').lower()
+                if gw_status == 'successful':
+                    tx_currency = (tx_data.get('currency') or '').strip().upper()
+                    if tx_currency and payment.currency and tx_currency != payment.currency.upper():
+                        return Response(
+                            {'detail': f'Currency mismatch: expected {payment.currency}, gateway reported {tx_currency}.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    raw_amount = tx_data.get('amount')
+                    if raw_amount is None:
+                        return Response(
+                            {'detail': 'Amount missing from Flutterwave verification response.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    paid_amount = Decimal(str(raw_amount))
+                    if paid_amount < payment.amount:
+                        return Response(
+                            {'detail': f'Amount mismatch: expected {payment.amount}, gateway reported {paid_amount}.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    newly_verified = False
+                    with transaction.atomic():
+                        locked = Payment.objects.select_for_update().get(id=payment.id)
+                        if locked.status != Payment.SUCCESS:
+                            locked.status = Payment.SUCCESS
+                            locked.flutterwave_transaction_id = tx_data.get('id')
+                            locked.verified_at = timezone.now()
+                            charged_amount = Decimal(str(tx_data.get('charged_amount', 0) or 0))
+                            locked.gateway_fee = max(Decimal('0.00'), charged_amount - paid_amount)
+                            locked.net_amount = paid_amount
+                            locked.save()
+                            fulfill_payment(locked, tx_data)
+                            newly_verified = True
+                        payment = locked
+                    if newly_verified:
+                        send_successful_payment_emails(payment)
+                    return Response({
+                        'status': 'verified' if newly_verified else 'already_success',
+                        'gateway_status': gw_status,
+                        'message': f'Payment #{payment.id} verified on Flutterwave and user access granted.',
+                        'payment': PaymentSerializer(payment).data,
+                    }, status=status.HTTP_200_OK)
+                elif gw_status in ('failed', 'cancelled'):
+                    payment.status = Payment.FAILED
+                    payment.save(update_fields=['status'])
+                return Response({
+                    'status': 'not_successful',
+                    'gateway_status': gw_status or 'unknown',
+                    'message': f'Flutterwave reports status "{gw_status or "unknown"}" for payment #{payment.id}.',
+                    'payment': PaymentSerializer(payment).data,
+                }, status=status.HTTP_200_OK)
+            except FlutterwaveError as e:
+                return Response({'detail': f'Flutterwave verification failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Default: Paystack
+        ref = payment.paystack_reference
+        if not ref:
+            return Response({'detail': 'Payment has no Paystack reference to verify.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            client = PaystackClient()
+            tx_data = client.verify_payment(ref)
+        except PaystackError as e:
+            return Response({'detail': f'Paystack verification failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        gw_status = (tx_data.get('status') or '').lower()
+        if gw_status == 'success':
+            tx_currency = (tx_data.get('currency') or '').strip().upper()
+            if tx_currency and payment.currency and tx_currency != payment.currency.upper():
+                return Response(
+                    {'detail': f'Currency mismatch: expected {payment.currency}, Paystack reported {tx_currency}.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            paid_kobo = tx_data.get('amount')
+            expected_kobo = int(Decimal(str(payment.amount)) * Decimal('100'))
+            if paid_kobo is None or int(paid_kobo) < expected_kobo:
+                logger.critical(
+                    f"Admin reverify amount mismatch for payment {payment.id} ({ref}): expected {expected_kobo} kobo, got {paid_kobo} kobo"
+                )
+                return Response(
+                    {'detail': f'Amount mismatch: expected {expected_kobo} kobo, Paystack reported {paid_kobo} kobo.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            newly_verified = False
+            with transaction.atomic():
+                locked = Payment.objects.select_for_update().get(id=payment.id)
+                if locked.status != Payment.SUCCESS:
+                    locked.status = Payment.SUCCESS
+                    locked.verified_at = timezone.now()
+                    locked.gateway_fee = Decimal(str(tx_data.get('fees', 0) or 0)) / Decimal('100')
+                    locked.net_amount = Decimal(str(tx_data.get('net', 0) or 0)) / Decimal('100')
+                    locked.save()
+                    fulfill_payment(locked, tx_data)
+                    newly_verified = True
+                payment = locked
+
+            if newly_verified:
+                send_successful_payment_emails(payment)
+            return Response({
+                'status': 'verified' if newly_verified else 'already_success',
+                'gateway_status': gw_status,
+                'message': f'Payment #{payment.id} verified on Paystack and user access granted.',
+                'payment': PaymentSerializer(payment).data,
+            }, status=status.HTTP_200_OK)
+
+        if gw_status in ('failed', 'reversed') and payment.status != Payment.SUCCESS:
+            payment.status = Payment.FAILED
+            payment.save(update_fields=['status'])
+
+        return Response({
+            'status': 'not_successful',
+            'gateway_status': gw_status or 'unknown',
+            'message': f'Paystack reports status "{gw_status or "unknown"}" for payment #{payment.id}.',
+            'payment': PaymentSerializer(payment).data,
+        }, status=status.HTTP_200_OK)
+
+
+class AdminConfirmPaymentView(APIView):
+    """Master Admin endpoint to manually confirm a payment as successful and grant user access."""
+    permission_classes = [IsMasterAdmin]
+
+    def post(self, request, payment_id):
+        if request.data.get('confirm') is not True:
+            return Response(
+                {'detail': 'Explicit confirmation is required (confirm: true).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        note = (request.data.get('note') or '').strip()
+
+        try:
+            with transaction.atomic():
+                payment = Payment.objects.select_for_update().select_related('user', 'course', 'diploma').get(id=payment_id)
+
+                if payment.status == Payment.SUCCESS:
+                    fulfill_payment(payment, skip_consumables=True)
+                    return Response({
+                        'status': 'already_success',
+                        'message': f'Payment #{payment.id} was already marked successful (access verified).',
+                        'payment': PaymentSerializer(payment).data,
+                    }, status=status.HTTP_200_OK)
+
+                payment.status = Payment.SUCCESS
+                payment.verified_at = timezone.now()
+                payment.manual_confirmed_by = request.user
+                payment.manual_confirmed_at = timezone.now()
+                if note:
+                    payment.manual_confirmation_note = note
+                payment.save()
+
+                fulfill_payment(payment)
+
+            logger.info(
+                f"Payment #{payment.id} (ref={payment.paystack_reference or payment.flutterwave_reference}) "
+                f"manually confirmed by Master Admin {request.user.username} (note={note!r})"
+            )
+            send_successful_payment_emails(payment)
+
+            return Response({
+                'status': 'confirmed',
+                'message': f'Payment #{payment.id} manually confirmed and user access granted.',
+                'payment': PaymentSerializer(payment).data,
+            }, status=status.HTTP_200_OK)
+        except Payment.DoesNotExist:
+            return Response({'detail': 'Payment not found'}, status=status.HTTP_404_NOT_FOUND)

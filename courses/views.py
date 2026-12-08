@@ -482,7 +482,18 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['get'], permission_classes=[IsMasterAdmin])
     def admin_list(self, request):
-        queryset = Payment.objects.all().order_by('-created_at')
+        queryset = Payment.objects.select_related('user', 'course', 'diploma', 'manual_confirmed_by').order_by('-created_at')
+        status_filter = request.query_params.get('status')
+        if status_filter and status_filter in (Payment.PENDING, Payment.SUCCESS, Payment.FAILED):
+            queryset = queryset.filter(status=status_filter)
+        search = (request.query_params.get('search') or '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(paystack_reference__icontains=search) |
+                Q(flutterwave_reference__icontains=search) |
+                Q(user__email__icontains=search) |
+                Q(user__username__icontains=search)
+            )
         page = self.paginate_queryset(queryset)
         if page is not None:
             serializer = self.get_serializer(page, many=True)

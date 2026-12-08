@@ -269,11 +269,23 @@ class Payment(models.Model):
     flutterwave_reference = models.CharField(max_length=255, blank=True, null=True, unique=True, help_text="Flutterwave tx_ref code")
     flutterwave_transaction_id = models.CharField(max_length=255, blank=True, null=True, help_text="Flutterwave transaction ID")
     
-    provider_reference = models.CharField(max_length=255, blank=True, null=True)
+    provider_reference = models.TextField(blank=True, null=True)
     
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=PENDING)
     created_at = models.DateTimeField(auto_now_add=True)
     verified_at = models.DateTimeField(null=True, blank=True, help_text="When payment was verified")
+    
+    # Manual admin confirmation audit fields
+    manual_confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='manually_confirmed_payments',
+        help_text="Admin who manually confirmed this payment"
+    )
+    manual_confirmed_at = models.DateTimeField(null=True, blank=True, help_text="When payment was manually confirmed by admin")
+    manual_confirmation_note = models.TextField(blank=True, null=True, help_text="Optional admin note on manual confirmation")
     
     # Webhook tracking for payment reconciliation
     webhook_received = models.BooleanField(default=False, help_text="Whether webhook confirmation received from gateway")
@@ -1435,6 +1447,28 @@ class ExamReferralPromoConfig(models.Model):
         if not obj:
             obj = cls.objects.create()
         return obj
+
+
+class WebhookEventLog(models.Model):
+    """Audit log of incoming payment gateway webhook requests."""
+    provider = models.CharField(max_length=32, default='paystack')
+    event = models.CharField(max_length=100, blank=True, default='')
+    reference = models.CharField(max_length=255, blank=True, default='', db_index=True)
+    signature_valid = models.BooleanField(default=False)
+    status = models.CharField(max_length=32, default='received')
+    message = models.TextField(blank=True, default='')
+    payload = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['provider', '-created_at']),
+            models.Index(fields=['reference', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f"[{self.provider}] {self.event or 'unknown'} ({self.reference or 'no-ref'}) - {self.status}"
 
 
 # Import and expose subscription models
